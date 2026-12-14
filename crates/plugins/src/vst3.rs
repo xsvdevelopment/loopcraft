@@ -47,7 +47,8 @@ pub struct Descriptor {
 
 /// One loaded plugin bundle.
 pub struct Module {
-    factory: ComPtr<IPluginFactory>,
+    /// `None` only while the module is let go: released before the bundle is told so.
+    factory: Option<ComPtr<IPluginFactory>>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
     /// The library, let go after the factory; `None` for a module that is part of this program (a test's).
@@ -174,13 +175,13 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
     fn create<I: Interface>(&self, cid: &TUID) -> Option<ComPtr<I>> {
         let mut object: *mut c_void = ptr::null_mut();
-        let factory = &self.factory;
+        let factory = self.factory.as_ref()?;
         // SAFETY: the factory makes the object; `ComPtr` takes the reference it hands back.
         let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) }).ok()?;
         if made != kResultOk {
@@ -199,7 +200,9 @@ impl Drop for Module {
             std::mem::forget(library);
             return;
         }
-        // The factory goes first, then the bundle is told it is let go.
+        // The factory goes first, then the bundle is told it is let go. (A field would be released
+        // only after this, once the library is closed: a call into code no longer there.)
+        drop(self.factory.take());
         // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
         let ended = guard::call(|| unsafe {
             let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
@@ -639,7 +642,6 @@ pub(crate) struct Editor {
 /// Its fields are let go in the order they are declared: the processor before the component it
 /// is part of, as VST3 wants.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -663,6 +665,9 @@ pub struct Instance {
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last, so it is let go last: fields go in order, after `Drop`, and the bundle's exit and the
+    /// closing of its library must come after everything it made is released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.
